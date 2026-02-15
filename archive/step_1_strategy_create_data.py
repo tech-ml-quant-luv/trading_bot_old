@@ -4,14 +4,20 @@ import numpy as np
 
 def data_wrangling(filename):
 
+
     try:
-        df = pd.read_parquet(f"../fresh_data_nifty_50/{filename}.parquet")
+        # df = pd.read_parquet(f"../fresh_data_nifty_50/{filename}.parquet")
+        df = pd.read_csv(f"../temp_data_with_inference/{filename}.csv")
     except FileNotFoundError:
         print(f"File not found: {filename}.parquet")
         return
     # df = pd.read_parquet(f"./fresh_data_nifty_50/{filename}.parquet")
     if "datetime" in df.columns:
+        df["datetime"] = pd.to_datetime(df["datetime"])
         df = df.set_index("datetime")
+    required_columns = ["open", "high", "low", "close", "volume", "y_pred"]
+    df = df[required_columns]
+    df = df.loc["2026-02-05":]
     return df
 
 def ema(source: pd.Series, length: int) -> pd.Series:
@@ -105,8 +111,7 @@ def creating_entry_and_exit_conditions(df):
         & (df['close'] <= df["sma_20"])
         & (df["volume"] > df["volume_ma"])
         & not_last_bar
-        # & (df["sma_50"] > df["sma_200"])  #Try adding this back
-        # & (df["close"].shift()>df["sma_50"]) #Try adding this back
+        & (df["y_pred"]==1)
     ).astype(int)
 
     entry_signal_short = (
@@ -116,8 +121,7 @@ def creating_entry_and_exit_conditions(df):
         & (df['close'] >= df["sma_20"])
         & (df["volume"] > df["volume_ma"])
         & not_last_bar
-        # & (df["sma_50"] < df["sma_200"])  #Try adding this back
-        # & (df["close"].shift()<df["sma_50"]) #Try adding this back
+        & (df["y_pred"]==1)
     ).astype(int)
 
     #Entry Signals
@@ -166,6 +170,8 @@ def creating_long_positions(df, filename):
     entry_index = None
     df["ml_target"] =  np.nan
     df["holding_period"] = np.nan
+    df["trade_end_price"] = np.nan
+    df["trade_end_time"] = ""
 
     for i in range(len(df)):
         idx = df.index[i]
@@ -188,7 +194,7 @@ def creating_long_positions(df, filename):
             elif current_high >= target_price:  # ← Check SECOND
                 exit_price = target_price
                 exit_reason = "TARGET"
-            elif idx.hour == 15 and idx.minute == 30:  # ← Check LAST
+            elif idx.hour == 15 and idx.minute == 25:  # ← Check LAST
                 exit_price = current_close
                 exit_reason = "EOD"
             else:
@@ -215,11 +221,13 @@ def creating_long_positions(df, filename):
 
                 # Assign to dataframe at exit bar
 
-                df.loc[idx, 'trade_pnl'] =  pnl_total_net
-                df.loc[idx, 'exit_reason'] = exit_reason
+                df.loc[entry_index, 'trade_pnl'] =  pnl_total_net
+                df.loc[entry_index, 'exit_reason'] = exit_reason
                 # Use percentage return (comparable across stocks):
                 df.loc[entry_index, 'ml_target'] = (pnl_per_share_net / entry_price) * 100
                 df.loc[entry_index, "holding_period"] = i - df.index.get_loc(entry_index)
+                df.loc[entry_index, "trade_end_price"] = exit_price
+                df.loc[entry_index, "trade_end_time"] = str(idx)
 
 
                 #Reset state
@@ -228,7 +236,7 @@ def creating_long_positions(df, filename):
                 entry_price = np.nan
                 stop_price = np.nan
                 target_price = np.nan
-        
+
         #Entry logic
         elif df.loc[idx, "entry_signal"] == 1 and (not in_trade):
             in_trade = True
@@ -265,6 +273,8 @@ def creating_short_positions(df, filename):
     entry_index_short = None
     df["ml_target_short"] = np.nan
     df["holding_period_short"] = np.nan
+    df["trade_end_price_short"] = np.nan
+    df["trade_end_time_short"] = ""
 
     for i in range(len(df)):
         idx = df.index[i]
@@ -285,7 +295,7 @@ def creating_short_positions(df, filename):
             elif current_low <= target_price_short:  # ← Check SECOND
                 exit_price = target_price_short
                 exit_reason = "TARGET"
-            elif idx.hour == 15 and idx.minute == 30:  # ← Check LAST
+            elif idx.hour == 15 and idx.minute == 25:  # ← Check LAST
                 exit_price = current_close
                 exit_reason = "EOD"
             else:
@@ -309,12 +319,14 @@ def creating_short_positions(df, filename):
                 trade_pnls_short.append(pnl_total_net)
 
                 # Assign to dataframe at exit bar
-                df.loc[idx, 'trade_pnl_short'] = pnl_total_net
-                df.loc[idx, 'exit_reason_short'] = exit_reason
-                
+                df.loc[entry_index_short, 'trade_pnl_short'] = pnl_total_net
+                df.loc[entry_index_short, 'exit_reason_short'] = exit_reason
+
                 # Use percentage return (comparable across stocks):
                 df.loc[entry_index_short, 'ml_target_short'] = (pnl_per_share_net / entry_price_short) * 100
                 df.loc[entry_index_short, "holding_period_short"] = i - df.index.get_loc(entry_index_short)
+                df.loc[entry_index_short, "trade_end_price_short"] = exit_price
+                df.loc[entry_index_short, "trade_end_time_short"] = str(idx)
 
                 # Reset state
                 in_trade_short = False
@@ -416,9 +428,9 @@ def apply_year_on_year(df, filename):
 
 
 def save_results(df, filename):
-    required_columns = ['open', 'high', 'low', 'close', 'volume', 'resistance', 'support','atr', 'sma_50', 'sma_200', 'sma_20','ml_target', 'ml_target_short', 'trade_pnl', 'trade_pnl_short', 'equity_curve']
+    required_columns = ['open', 'high', 'low', 'close', 'volume', 'resistance', 'support','atr', 'sma_50', 'sma_200', 'sma_20','ml_target', 'ml_target_short', 'trade_pnl', 'trade_pnl_short', 'trade_end_price', 'trade_end_time', 'trade_end_price_short', 'trade_end_time_short', 'equity_curve', 'y_pred']
     df = df[required_columns]
-    df.to_csv(f"./raw_data_for_machine_learning/{filename}.csv", index='datetime')
+    df.to_csv(f"./ml_results/{filename}.csv", index='datetime')
 
 
 def common_function(filename):
@@ -433,3 +445,10 @@ def common_function(filename):
     save_results(df, filename)
     
     return filename
+
+if __name__ == "__main__":
+    filename = "TRENT"
+    top_picks = ["SUNPHARMA","TECHM","TRENT", "ETERNAL", "MAXHEALTH", "JIOFIN", "POWERGRID", "TATACONSUM", "BHARTIARTL", "NESTLEIND"]
+
+    for filename in top_picks:
+        common_function(filename)
